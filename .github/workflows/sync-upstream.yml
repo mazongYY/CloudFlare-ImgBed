@@ -42,16 +42,27 @@ jobs:
           ALLOW_BREAKING_UPDATE: ${{ github.event_name == 'workflow_dispatch' && inputs.confirm_breaking_update == true }}
         run: bash .github/breaking-updates/scripts/breaking-update-guard.sh check
 
+      # 通过 GitHub 服务端 merge-upstream API 同步，不再使用 git push。
+      # 原因：git push 携带 .github/workflows/ 变更时，若令牌缺少 workflows 权限，
+      # GitHub 会在服务端拒绝（refusing to allow a GitHub App to create or update workflow）。
+      # 服务端合并只需 contents: write，且会生成标准 merge commit 保留完整历史。
       - name: Sync upstream changes
         id: sync
         if: steps.breaking_guard.outputs.blocked != 'true'
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
-        with:
-          upstream_sync_repo: MarSeventh/CloudFlare-ImgBed
-          upstream_sync_branch: main
-          target_sync_branch: main
-          target_repo_token: ${{ secrets.ACTIONS_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
-          test_mode: false
+        env:
+          GH_TOKEN: ${{ secrets.ACTIONS_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          UPSTREAM_REPO: MarSeventh/CloudFlare-ImgBed
+        run: |
+          set -euo pipefail
+          echo "Requesting server-side merge from ${UPSTREAM_REPO}:main ..."
+          if ! resp="$(gh api -X POST "/repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main 2>&1)"; then
+            echo "::error::Server-side merge from ${UPSTREAM_REPO}:main failed."
+            echo "$resp"
+            echo "::error::若为合并冲突 HTTP 409，请本地解决后推送，或使用 GitHub 页面 Sync fork。"
+            exit 1
+          fi
+          echo "$resp"
+          echo "merge_type=$(echo "$resp" | jq -r '.merge_type')"
 
       - name: Complete breaking update notices
         if: steps.sync.outcome == 'success'
@@ -59,26 +70,22 @@ jobs:
           GH_TOKEN: ${{ secrets.ACTIONS_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
         run: bash .github/breaking-updates/scripts/breaking-update-guard.sh complete
 
-      - name: Trigger Worker deploy
-        if: steps.sync.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ secrets.ACTIONS_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
-        run: gh workflow run deploy-worker.yml --repo "${{ github.repository }}" --ref main
-
+      # 部署由 merge-upstream 产生的 push 事件自动触发 deploy-worker.yml，
+      # 因此不再手动 gh workflow run，避免重复并发部署。
       - name: Sync failure guidance
         if: failure() && steps.sync.outcome == 'failure'
         run: |
           {
             echo "## ⚠️ 上游同步未完成 / Upstream synchronization did not complete"
             echo
-            echo "上游同步步骤未能完成。若上游近期修改了 workflow 文件，GitHub 可能会暂停包含 workflow 变更的自动同步；也可能是当前 Fork 的 Actions 权限或同步权限发生了变化。"
+            echo "服务端 merge-upstream 合并失败，通常是上游与本 Fork 存在真实合并冲突（HTTP 409）。"
             echo
-            echo "The upstream synchronization step could not be completed. If the upstream workflow files changed recently, GitHub may pause automatic synchronization that includes workflow changes. The issue may also be related to Actions or synchronization permissions in this fork."
+            echo "The server-side merge-upstream call failed, usually because upstream and this fork have a genuine merge conflict (HTTP 409)."
             echo
-            echo "建议先在 GitHub 页面手动执行一次 **Sync fork**，确认 Actions 具有读写权限后，再重新运行本工作流。"
+            echo "处理方式：本地 git fetch upstream && git merge upstream/main，解决冲突后推送；或在 GitHub 页面使用 Sync fork。"
             echo
-            echo "Please manually use **Sync fork** on GitHub, confirm that Actions has read and write permissions, and then rerun this workflow."
+            echo "Fix: run git fetch upstream && git merge upstream/main locally, resolve conflicts, then push; or use Sync fork in the GitHub UI."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "[Error] 上游同步未能完成。若上游近期修改了 workflow 文件，请先在 GitHub 页面手动执行一次 Sync Fork，然后重新运行本工作流。"
-          echo "[Error] The upstream sync could not be completed. If the upstream workflow files changed recently, manually run Sync Fork on GitHub and then rerun this workflow."
+          echo "[Error] 上游同步未能完成，请检查是否存在合并冲突。"
+          echo "[Error] The upstream sync could not be completed; check for merge conflicts."
           exit 1
